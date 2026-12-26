@@ -28,7 +28,9 @@ const pos=new Float32Array(MAX*3), vel=new Float32Array(MAX*3), acc=new Float32A
 const rho=new Float32Array(MAX), heat=new Float32Array(MAX), dheat=new Float32Array(MAX);
 const base=new Float32Array(MAX*3), col=new Float32Array(MAX*3);
 const pairs=new Int32Array(MAX*160);
-let n=0, paused=false;
+let n=0, paused=false, speed=0;
+const SPEEDS=[1,2,0.25], pk=new Float32Array(MAX), glow=new Float32Array(MAX*3);
+const KC=0.45*K, KM=1.15*K;           // dense iron core, lighter rock mantle
 
 function step(){
   acc.fill(0,0,n*3); dheat.fill(0,0,n); rho.fill(PM*C,0,n);
@@ -61,13 +63,13 @@ function step(){
       const q=-0.5*PM*visc*vx*grad;
       dheat[i]-=q; dheat[j]-=q;
     }
-    const f=-PM*(2*K+visc)*grad;
+    const f=-PM*(pk[i]+pk[j]+visc)*grad;
     acc[a]+=f*x; acc[a+1]+=f*y; acc[a+2]+=f*z;
     acc[b]-=f*x; acc[b+1]-=f*y; acc[b+2]-=f*z;
   }
   for(let i=0;i<n;i++){
     for(let a=i*3;a<i*3+3;a++){ vel[a]+=acc[a]*DT; pos[a]+=vel[a]*DT; }
-    heat[i]=heat[i]*0.995+Math.abs(dheat[i])*DT;
+    heat[i]=heat[i]*0.998+Math.abs(dheat[i])*DT;
   }
 }
 
@@ -82,6 +84,7 @@ function makeTemplate(count,radius){
   n=count;
   for(let i=0;i<n;i++) pos.set(pts[i],i*3);
   vel.fill(0);
+  for(let i=0;i<n;i++) pk[i]=i<n*0.3?KC:KM;
   for(let s=0;s<250;s++){ step(); for(let a=0;a<n*3;a++) vel[a]*=0.9; }
   const out=pos.slice(0,n*3);
   n=0; heat.fill(0);
@@ -89,30 +92,31 @@ function makeTemplate(count,radius){
 }
 const small=makeTemplate(150,0.12), big=makeTemplate(300,0.12);
 
-function addBody(tpl,p,v,hex){
-  const count=tpl.length/3;
-  const drop=n+count-MAX;
+function addBody(tpl,p,v,hex,land){
+  const count=tpl.length/3, drop=n+count-MAX;
   if(drop>0) remove(0,drop);
-  const c=new THREE.Color(hex);
+  const rock=new THREE.Color(hex), iron=new THREE.Color(0x9a8478), green=new THREE.Color(0x4f9a4a);
+  const spin=(Math.random()-0.5)*1.4;
   for(let i=0;i<count;i++){
-    const a=(n+i)*3;
-    pos[a]=tpl[i*3]+p.x; pos[a+1]=tpl[i*3+1]+p.y; pos[a+2]=tpl[i*3+2]+p.z;
-    vel[a]=v.x; vel[a+1]=v.y; vel[a+2]=v.z;
-    const s=0.75+Math.random()*0.25;
-    base[a]=c.r*s; base[a+1]=c.g*s; base[a+2]=c.b*s;
-    heat[n+i]=0;
+    const a=(n+i)*3, x=tpl[i*3], y=tpl[i*3+1], z=tpl[i*3+2], core=i<count*0.3;
+    pos[a]=x+p.x; pos[a+1]=y+p.y; pos[a+2]=z+p.z;
+    vel[a]=v.x+spin*z; vel[a+1]=v.y; vel[a+2]=v.z-spin*x;
+    const c=core?iron:(land&&i>count*0.6&&Math.sin(40*x)+Math.sin(35*y+1)+Math.sin(45*z+2)>0.5)?green:rock;
+    const k=0.8+Math.random()*0.2;
+    base[a]=c.r*k; base[a+1]=c.g*k; base[a+2]=c.b*k;
+    pk[n+i]=core?KC:KM; heat[n+i]=0;
   }
   n+=count;
 }
 function remove(start,count){
   for(const arr of [pos,vel,base]) arr.copyWithin(start*3,(start+count)*3,n*3);
-  heat.copyWithin(start,start+count,n);
+  for(const arr of [heat,pk]) arr.copyWithin(start,start+count,n);
   n-=count;
 }
 function reset(){
   n=0;
   const V=THREE.Vector3, r=0.5, M=PM*450, v=0.7*Math.sqrt(M/r);
-  addBody(big,new V(-r/3,1.3,-1.1),new V(0,0,v/3),0x3f8cff);
+  addBody(big,new V(-r/3,1.3,-1.1),new V(0,0,v/3),0x3f7fe0,true);
   addBody(small,new V(2*r/3,1.3,-1.1),new V(0,0,-2*v/3),0xc9a27a);
 }
 
@@ -127,12 +131,29 @@ renderer.xr.enabled=true;
 document.body.appendChild(renderer.domElement);
 
 const cv=document.createElement('canvas'); cv.width=cv.height=64;
-const g=cv.getContext('2d'); g.fillStyle='#fff'; g.beginPath(); g.arc(32,32,30,0,7); g.fill();
+const g=cv.getContext('2d'); const sh=g.createRadialGradient(23,21,2,32,32,34);
+sh.addColorStop(0,'#fff'); sh.addColorStop(0.45,'#bbb'); sh.addColorStop(1,'#333');
+g.fillStyle=sh; g.beginPath(); g.arc(32,32,30,0,7); g.fill();
 const geo=new THREE.BufferGeometry();
 geo.setAttribute('position',new THREE.BufferAttribute(pos,3).setUsage(THREE.DynamicDrawUsage));
 geo.setAttribute('color',new THREE.BufferAttribute(col,3).setUsage(THREE.DynamicDrawUsage));
-const cloud=new THREE.Points(geo,new THREE.PointsMaterial({size:0.032,map:new THREE.CanvasTexture(cv),alphaTest:0.5,vertexColors:true}));
+const cloud=new THREE.Points(geo,new THREE.PointsMaterial({size:0.034,map:new THREE.CanvasTexture(cv),alphaTest:0.5,vertexColors:true}));
 cloud.frustumCulled=false; scene.add(cloud);
+const hc=document.createElement('canvas'); hc.width=hc.height=64;
+const hg=hc.getContext('2d'), rg=hg.createRadialGradient(32,32,0,32,32,32);
+rg.addColorStop(0,'#fff'); rg.addColorStop(1,'#000'); hg.fillStyle=rg; hg.fillRect(0,0,64,64);
+const geo2=new THREE.BufferGeometry();
+geo2.setAttribute('position',geo.attributes.position);
+geo2.setAttribute('color',new THREE.BufferAttribute(glow,3).setUsage(THREE.DynamicDrawUsage));
+const halo=new THREE.Points(geo2,new THREE.PointsMaterial({size:0.11,map:new THREE.CanvasTexture(hc),vertexColors:true,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending}));
+halo.frustumCulled=false; scene.add(halo);
+scene.add(new THREE.GridHelper(10,20,0x26365c,0x131b30));
+const tc=document.createElement('canvas'); tc.width=512; tc.height=300;
+const tx=tc.getContext('2d'); tx.fillStyle='#cfd9ff'; tx.font='28px sans-serif';
+['Left stick: move','Right stick: turn, rise, sink','Stick click: go back to start','Trigger: throw a planet','Grip: reset planets','A or X: pause','B or Y: change time speed'].forEach((l,i)=>tx.fillText(l,10,36+i*40));
+const panel=new THREE.Mesh(new THREE.PlaneGeometry(0.6,0.35),new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(tc),transparent:true}));
+panel.position.set(-0.75,1.3,-1.1); panel.rotation.y=0.55; scene.add(panel);
+const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
 
 const stars=[];
 for(let i=0;i<900;i++){
@@ -140,7 +161,7 @@ for(let i=0;i<900;i++){
 }
 const sg=new THREE.BufferGeometry();
 sg.setAttribute('position',new THREE.Float32BufferAttribute(stars,3));
-scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0x99a5cc,size:0.12})));
+scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0x99a5cc,size:0.14})));
 
 // Controllers
 const hands=[0,1].map(i=>{
@@ -156,13 +177,13 @@ const hands=[0,1].map(i=>{
     const v=new THREE.Vector3();
     if(hist.length>1){
       const a=hist[0], b=hist[hist.length-1];
-      v.subVectors(b.p,a.p).divideScalar(Math.max((b.t-a.t)/1000,0.01)).multiplyScalar(0.3).clampLength(0,0.8);
+      v.subVectors(b.p,a.p).divideScalar(Math.max((b.t-a.t)/1000,0.01)).multiplyScalar(0.3).clampLength(0,0.8).applyQuaternion(rig.quaternion);
     }
-    addBody(small,c.position,v,Math.random()<0.5?0x6be0b0:0xe06b8f);
+    addBody(small,c.getWorldPosition(new THREE.Vector3()),v,Math.random()<0.5?0x6be0b0:0xe06b8f);
   });
   c.addEventListener('squeezestart',reset);
-  c.addEventListener('connected',e=>c.userData.pad=e.data.gamepad);
-  scene.add(c);
+  c.addEventListener('connected',e=>{c.userData.pad=e.data.gamepad; c.userData.hand=e.data.handedness;});
+  rig.add(c);
   return {c,hist};
 });
 
@@ -191,16 +212,41 @@ if(navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
 
 reset();
 let last=0, bank=0;
+const UP=new THREE.Vector3(0,1,0), head=new THREE.Vector3(), fwd=new THREE.Vector3();
+let turned=false;
+function locomote(h,dt){
+  const pad=h.c.userData.pad;
+  const tap=i=>{const d=!!pad.buttons[i]?.pressed, hit=d&&!h.was[i]; h.was[i]=d; return hit;};
+  if(tap(4)) paused=!paused;
+  if(tap(5)) speed=(speed+1)%SPEEDS.length;
+  if(tap(3)){ rig.position.set(0,0,0); rig.rotation.set(0,0,0); return; }
+  const dead=v=>Math.abs(v)>0.18?v:0;
+  const x=dead(pad.axes[2]||0), y=dead(pad.axes[3]||0);
+  const m=renderer.xr.getCamera(camera).matrixWorld;
+  head.setFromMatrixPosition(m);
+  fwd.set(-m.elements[8],0,-m.elements[10]).normalize();
+  if(h.c.userData.hand==='left'){
+    rig.position.addScaledVector(fwd,-y*dt);
+    rig.position.x-=fwd.z*x*dt; rig.position.z+=fwd.x*x*dt;
+  } else {
+    rig.position.y-=y*dt*0.7;
+    if(Math.abs(x)>0.7&&!turned){
+      const a=-Math.sign(x)*Math.PI/6;
+      rig.position.sub(head).applyAxisAngle(UP,a).add(head); rig.rotation.y+=a; turned=true;
+    }
+    if(Math.abs(x)<0.3) turned=false;
+  }
+}
+hands.forEach(h=>h.was=[]);
 renderer.setAnimationLoop(t=>{
-  bank=Math.min(bank+(t-last)/1000,DT*2); last=t;
+  const dt=Math.min((t-last)/1000,0.05); last=t;
+  bank=Math.min(bank+dt*SPEEDS[speed],DT*2);
   for(const h of hands){
     h.hist.push({p:h.c.position.clone(),t});
     if(h.hist.length>6) h.hist.shift();
-    const down=!!h.c.userData.pad?.buttons[4]?.pressed;
-    if(down && !h.was) paused=!paused;
-    h.was=down;
+    if(renderer.xr.isPresenting&&h.c.userData.pad) locomote(h,dt);
   }
-  if(bank>=DT){
+  while(bank>=DT){
     bank-=DT;
     if(!paused){
       step();
@@ -208,13 +254,14 @@ renderer.setAnimationLoop(t=>{
         if(Math.hypot(pos[i*3],pos[i*3+1]-1.3,pos[i*3+2]+1.1)>5) remove(i,1);
     }
   }
-  // shock heating glows orange, then white
+  // shock heating: red, then orange, then yellow-white
   for(let i=0;i<n;i++){
-    const a=i*3, w=Math.min(heat[i]*40,1);
-    col[a]=base[a]+(1-base[a])*w;
-    col[a+1]=base[a+1]+(0.75-base[a+1])*w;
-    col[a+2]=base[a+2]*(1-w*0.6)+Math.max(w-0.7,0);
+    const a=i*3, w=Math.min(heat[i]*40,1), m=Math.min(w*1.6,1);
+    const hr=1, hgr=0.15+0.8*w, hb=Math.max(w*1.6-0.8,0);
+    col[a]=base[a]*(1-m)+hr*m; col[a+1]=base[a+1]*(1-m)+hgr*m; col[a+2]=base[a+2]*(1-m)+hb*m;
+    glow[a]=hr*w*0.35; glow[a+1]=hgr*w*0.3; glow[a+2]=hb*w*0.25;
   }
+  geo2.setDrawRange(0,n); geo2.attributes.color.needsUpdate=true;
   geo.setDrawRange(0,n);
   geo.attributes.position.needsUpdate=true;
   geo.attributes.color.needsUpdate=true;
