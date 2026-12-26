@@ -11,37 +11,51 @@ const MAX=2000,H=0.06,H2=H*H,EPS2=0.015**2,PM=0.02/300,DT=0.01,C=21/(2*Math.PI*H
 const K=2*0.12*0.12/Math.PI, TOUCH=0.025, STIFF=40, DAMP=8, STAR=600;
 const F=k=>new Float32Array(MAX*k);
 const pos=F(3),vel=F(3),acc=F(3),nr=F(3),mat=F(3),shade=F(3),info=F(4),rho=F(1),heat=F(1),dh=F(1),pk=F(1),kind=F(1),inv=F(1);
-const pairs=new Int32Array(MAX*160), par=new Int32Array(MAX);
+const pairs=new Int32Array(MAX*160), grav=F(3), cell=new Int32Array(MAX*3), next=new Int32Array(MAX), table=new Int32Array(4096);
+let fresh=true, phase=0;
 let n=0,limit=900,per=200,starM=0,paused=false,speed=0,pick=0,bound=1;
 const SPEEDS=[1,2,0.25], BOUNDS=[10,50,200,Infinity];
-const THROWS=['Random','Earth-like','Gas giant','Mars-like','Moon rock','Ice giant'];
-const find=i=>{while(par[i]!==i) i=par[i]=par[par[i]]; return i;};
+const THROWS=['Random','Earth-like','Gas giant','Mars-like','Moon rock','Ice giant','Star'];
+const hash=(x,y,z)=>(Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791))&4095;
 
 function step(){
-  acc.fill(0,0,n*3); nr.fill(0,0,n*3); dh.fill(0,0,n); rho.fill(PM*C,0,n);
-  for(let i=0;i<n;i++) par[i]=i;
+  // long-range gravity changes slowly: refresh a quarter of the particles per step
+  phase=(phase+1)%4;
+  for(let i=fresh?0:phase;i<n;i+=fresh?1:4){
+    const px=pos[i*3],py=pos[i*3+1],pz=pos[i*3+2];
+    let gx=0,gy=0,gz=0;
+    for(let b=0,e=n*3;b<e;b+=3){
+      const x=pos[b]-px,y=pos[b+1]-py,z=pos[b+2]-pz,q=x*x+y*y+z*z+EPS2,g=PM/(q*Math.sqrt(q));
+      gx+=g*x; gy+=g*y; gz+=g*z;
+    }
+    grav[i*3]=gx; grav[i*3+1]=gy; grav[i*3+2]=gz;
+  }
+  fresh=false;
+  acc.set(grav.subarray(0,n*3)); nr.fill(0,0,n*3); dh.fill(0,0,n); rho.fill(PM*C,0,n);
+  // short-range forces: only look in neighbouring grid cells
+  table.fill(-1);
   let np=0;
   for(let i=0;i<n;i++){
-    const a=i*3;
-    for(let j=i+1;j<n;j++){
-      const b=j*3,x=pos[a]-pos[b],y=pos[a+1]-pos[b+1],z=pos[a+2]-pos[b+2];
-      const r2=x*x+y*y+z*z,s=r2+EPS2,g=PM/(s*Math.sqrt(s));
-      let f=0;
-      if(r2<H2){
-        const r=Math.sqrt(r2)||1e-6,t=1-r/H,w=PM*C*t*t*t*t*(1+4*r/H);
-        rho[i]+=w; rho[j]+=w;
-        nr[a]+=x*w; nr[a+1]+=y*w; nr[a+2]+=z*w; nr[b]-=x*w; nr[b+1]-=y*w; nr[b+2]-=z*w;
-        if(np<pairs.length){pairs[np++]=i; pairs[np++]=j;}
-        if(r<TOUCH){ // solid contact: matter cannot share space
-          const vn=((vel[a]-vel[b])*x+(vel[a+1]-vel[b+1])*y+(vel[a+2]-vel[b+2])*z)/r;
-          f=Math.max(STIFF*(1-r/TOUCH)-DAMP*vn,0)/r;
-          if(vn<0){const q=-vn*0.02; dh[i]+=q; dh[j]+=q;}
-        }
-        if(r<0.035) par[find(i)]=find(j);
+    const a=i*3,cx=Math.floor(pos[a]/H),cy=Math.floor(pos[a+1]/H),cz=Math.floor(pos[a+2]/H);
+    for(let ox=cx-1;ox<=cx+1;ox++)for(let oy=cy-1;oy<=cy+1;oy++)for(let oz=cz-1;oz<=cz+1;oz++)
+    for(let j=table[hash(ox,oy,oz)];j>=0;j=next[j]){
+      const b=j*3;
+      if(cell[b]!==ox||cell[b+1]!==oy||cell[b+2]!==oz) continue;
+      const x=pos[a]-pos[b],y=pos[a+1]-pos[b+1],z=pos[a+2]-pos[b+2],r2=x*x+y*y+z*z;
+      if(r2>=H2) continue;
+      const d=Math.sqrt(r2)||1e-6,t=1-d/H,w=PM*C*t*t*t*t*(1+4*d/H);
+      rho[i]+=w; rho[j]+=w;
+      nr[a]+=x*w; nr[a+1]+=y*w; nr[a+2]+=z*w; nr[b]-=x*w; nr[b+1]-=y*w; nr[b+2]-=z*w;
+      if(np<pairs.length){pairs[np++]=i; pairs[np++]=j;}
+      if(d<TOUCH){
+        const vn=((vel[a]-vel[b])*x+(vel[a+1]-vel[b+1])*y+(vel[a+2]-vel[b+2])*z)/d;
+        const f=Math.max(STIFF*(1-d/TOUCH)-DAMP*vn,0)/d;
+        acc[a]+=f*x; acc[a+1]+=f*y; acc[a+2]+=f*z; acc[b]-=f*x; acc[b+1]-=f*y; acc[b+2]-=f*z;
+        if(vn<-0.08){const q=-vn*0.02; dh[i]+=q; dh[j]+=q;}
       }
-      const k=f-g;
-      acc[a]+=k*x; acc[a+1]+=k*y; acc[a+2]+=k*z; acc[b]-=k*x; acc[b+1]-=k*y; acc[b+2]-=k*z;
     }
+    cell[a]=cx; cell[a+1]=cy; cell[a+2]=cz;
+    const k=hash(cx,cy,cz); next[i]=table[k]; table[k]=i;
   }
   for(let p=0;p<np;p+=2){
     const i=pairs[p],j=pairs[p+1],a=i*3,b=j*3,x=pos[a]-pos[b],y=pos[a+1]-pos[b+1],z=pos[a+2]-pos[b+2];
@@ -72,23 +86,37 @@ const radius=c=>0.026*Math.cbrt(0.239*c);
 function particle(p,v,m,type,k,invR){
   if(n>=limit) return;
   const a=n*3;
-  pos.set(p,a); vel.set(v,a); mat.set(m,a); nr.fill(0,a,a+3);
-  kind[n]=type; pk[n]=k; inv[n]=invR; heat[n]=0; rho[n]=2; par[n]=n; n++;
+  pos.set(p,a); vel.set(v,a); mat.set(m,a); nr.fill(0,a,a+3); fresh=true;
+  kind[n]=type; pk[n]=k; inv[n]=invR; heat[n]=0; rho[n]=2; n++;
 }
-function addBody(count,p,v,type,spin=(Math.random()-0.5)*1.4){
+// Let each new size of body settle in private once, so it spawns already at rest
+const cache={};
+function settled(count,rocky){
+  const key=count+':'+rocky;
+  if(cache[key]) return cache[key];
+  const arrays=[pos,vel,mat,kind,pk,inv,heat,rho], saved=arrays.map(q=>q.slice()), oldN=n, oldStar=starM;
+  n=0; starM=0;
+  for(let i=0;i<count;i++) particle(ball[i].map(q=>q*0.026),[0,0,0],[0,0,0],1,K*(rocky&&i<count*0.3?0.5:1.1),1);
+  for(let k=0;k<90;k++){step(); for(let c=0;c<n*3;c++) vel[c]*=0.85;}
+  const out=pos.slice(0,count*3), mid=[0,0,0];
+  for(let c=0;c<count*3;c++) mid[c%3]+=out[c]/count;
+  for(let c=0;c<count*3;c++) out[c]-=mid[c%3];
+  arrays.forEach((q,i)=>q.set(saved[i])); n=oldN; starM=oldStar; fresh=true;
+  return cache[key]=out;
+}
+function addBody(count,p,v,type,spin=(Math.random()-0.5)*0.5){
   count=Math.min(Math.round(count),limit);
   if(n+count>limit) remove(0,n+count-limit);
-  const R=radius(count), rocky=type===1||type===3||type===4||type===7;
+  const rocky=type===1||type===3||type===4||type===7, tpl=settled(count,rocky), R=radius(count);
   for(let i=0;i<count;i++){
-    const [x,y,z]=ball[i].map(q=>q*0.026), core=rocky&&i<count*0.3;
-    particle([p[0]+x,p[1]+y,p[2]+z],[v[0]+spin*z,v[1],v[2]-spin*x],[x/R,y/R,z/R],core?9:type,K*(core?0.5:1.1),1/R);
+    const x=tpl[i*3],y=tpl[i*3+1],z=tpl[i*3+2], core=rocky&&i<count*0.3;
+    particle([p[0]+x,p[1]+y,p[2]+z],[v[0]+spin*z,v[1],v[2]-spin*x],[Math.random(),0,0],core?9:type,K*(core?0.5:1.1),1/R);
   }
 }
 function remove(s,c){
-  for(const q of [pos,vel,mat,nr]) q.copyWithin(s*3,(s+c)*3,n*3);
+  for(const q of [pos,vel,mat,nr,grav]) q.copyWithin(s*3,(s+c)*3,n*3);
   for(const q of [kind,pk,inv,heat,rho]) q.copyWithin(s,s+c,n);
   n-=c;
-  for(let i=0;i<n;i++) par[i]=i;
 }
 
 // presets (the centre is 1.3 m up, 1.1 m ahead)
@@ -128,17 +156,17 @@ function pair(){
   const c=Math.min(per,limit/2),v=0.7*Math.sqrt(PM*2*c/0.55);
   addBody(c,at(-0.27,0,0),[0,0,v/2],1); addBody(c,at(0.27,0,0),[0,0,-v/2],3);
 }
-const newType=()=>pick?pick:1+Math.floor(Math.random()*5);
+const newType=()=>pick===6?8:pick?pick:1+Math.floor(Math.random()*5);
 
 // rendering
 const scene=new THREE.Scene(); scene.background=new THREE.Color(0x02030a);
 const camera=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,0.01,2000);
 camera.position.set(0,1.7,0.2); camera.lookAt(0,1.2,-1.1);
 const renderer=new THREE.WebGLRenderer({antialias:true});
-renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true; document.body.appendChild(renderer.domElement);
+renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true; renderer.xr.setFramebufferScaleFactor(0.9); document.body.appendChild(renderer.domElement);
 const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
 
-const sphere=new THREE.SphereGeometry(1,9,7),geo=new THREE.InstancedBufferGeometry();
+const sphere=new THREE.SphereGeometry(1,7,5),geo=new THREE.InstancedBufferGeometry();
 geo.index=sphere.index; geo.setAttribute('position',sphere.attributes.position);
 const attrs=[['offset',pos,3],['mat',mat,3],['info',info,4],['outward',shade,3]].map(([k,arr,s])=>{
   const q=new THREE.InstancedBufferAttribute(arr,s).setUsage(THREE.DynamicDrawUsage); geo.setAttribute(k,q); return q;});
@@ -147,29 +175,15 @@ vertexShader:`attribute vec3 offset,mat,outward; attribute vec4 info; varying ve
 void main(){vec3 w=offset+position*info.x; vM=mat+position*info.x*info.w; vI=info; vW=w;
 vN=normalize(position*(1.15-length(outward))+outward); gl_Position=projectionMatrix*viewMatrix*vec4(w,1.);}`,
 fragmentShader:`varying vec3 vM,vN,vW; varying vec4 vI;
-float h(vec3 p){return fract(sin(dot(p,vec3(12.9,78.2,37.7)))*43758.5);}
-float no(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
-return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
-mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
-float fb(vec3 p){return .55*no(p)+.3*no(p*2.3)+.15*no(p*5.1);}
 void main(){
-int t=int(vI.z+.5); vec3 m=vM,c; float e=fb(m*3.5), lat=m.y+(fb(m*4.)-.5)*.22;
-if(t==1){c=e>.53?mix(vec3(.12,.35,.1),vec3(.5,.4,.22),smoothstep(.56,.72,e)):mix(vec3(.01,.07,.25),vec3(.05,.28,.5),e*1.8);
- if(abs(m.y)>.82) c=vec3(.92); c=mix(c,vec3(1),smoothstep(.6,.8,fb(m*6.+9.))*.7);}
-else if(t==2){c=mix(vec3(.85,.75,.6),vec3(.48,.27,.14),smoothstep(-.3,.5,sin(lat*19.)));
- if(length((m-vec3(.3,-.35,.85))*vec3(1,1.8,1))<.28) c=vec3(.7,.22,.1);}
-else if(t==3){c=mix(vec3(.7,.3,.12),vec3(.35,.15,.08),smoothstep(.45,.65,e)); if(abs(m.y)>.86) c=vec3(.95);}
-else if(t==4){c=vec3(.25+.45*e)-.15*smoothstep(.6,.75,no(m*9.));}
-else if(t==5){c=mix(vec3(.2,.5,.75),vec3(.55,.8,.85),.5+.5*sin(lat*9.));}
-else if(t==6){c=mix(vec3(.9,.8,.55),vec3(.6,.48,.28),.5+.5*sin(lat*22.));}
-else if(t==7){c=mix(vec3(.95,.8,.5),vec3(.75,.52,.25),fb(m*vec3(2,7,2)));}
-else if(t==9){c=vec3(.6,.45,.38);}
-else if(t==10){c=mix(vec3(.85,.5,.3),vec3(.6,.78,.95),m.y)*(.7+.5*m.x);}
-else {float g=fb(vW*28.); c=mix(vec3(1,.35,.02),vec3(1,.95,.6),smoothstep(.3,.75,g));}
+int t=int(vI.z+.5);
+vec3 c = t==1?vec3(.2,.45,.85) : t==2?vec3(.82,.66,.45) : t==3?vec3(.75,.36,.18) : t==4?vec3(.55) :
+  t==5?vec3(.4,.75,.85) : t==6?vec3(.85,.72,.45) : t==7?vec3(.92,.75,.42) : t==8?vec3(1.,.68,.2) :
+  t==9?vec3(.6,.48,.42) : vec3(.72,.62,.52);
+c*=.88+.12*fract(vM.x*(t==10?1.:7.31));
 vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
 float d=max(dot(N,normalize(vec3(.6,.7,.5))),0.), rim=pow(1.-max(dot(N,V),0.),3.);
-vec3 lit=c*(.18+.95*d)+vec3(.1,.18,.32)*rim;
-if(t==8) lit=c+vec3(.5,.2,0)*rim;
+vec3 lit=t==8?c+vec3(.35,.2,.05)*(1.-rim):c*(.18+.95*d)+vec3(.1,.18,.32)*rim;
 float q=vI.y; vec3 hot=vec3(1.,.15+.8*q,max(q*1.6-.8,0.));
 gl_FragColor=vec4(mix(lit,hot,min(q*1.4,1.)),1.);}`}));
 cloud.frustumCulled=false; scene.add(cloud);
@@ -187,8 +201,8 @@ const fg=new THREE.BufferGeometry(); fg.setAttribute('position',new THREE.Buffer
 const fl=new THREE.Points(fg,new THREE.PointsMaterial({color:0xff7a18,size:0.018,transparent:true,opacity:0.85,blending:THREE.AdditiveBlending,depthWrite:false}));
 fl.frustumCulled=false; scene.add(fl);
 const rnd=()=>new THREE.Vector3().setFromSphericalCoords(1,Math.acos(2*Math.random()-1),Math.random()*6.283);
-function erupt(c,R){
-  const u=rnd(),side=rnd().cross(u).normalize(); let made=0;
+function erupt(c,R,u=rnd()){
+  const side=rnd().cross(u).normalize(); let made=0;
   for(const f of flares){
     if(f.life>0) continue;
     f.c.copy(c); f.p.copy(u).multiplyScalar(R).add(c);
@@ -199,7 +213,7 @@ function erupt(c,R){
 }
 const tmp=new THREE.Vector3();
 function updateFlares(stars,dt){
-  for(const s of stars) if(Math.random()<dt*1.5) erupt(s.c,s.r);
+  for(const s of stars) if(Math.random()<dt*1.5) erupt(s.c,s.r,s.u);
   flares.forEach((f,i)=>{
     if(f.life>0){ f.life-=dt; f.v.addScaledVector(tmp.subVectors(f.c,f.p).normalize(),0.25*dt); f.p.addScaledVector(f.v,dt); }
     fp.set(f.life>0?[f.p.x,f.p.y,f.p.z]:[0,-999,0],i*3);
@@ -218,7 +232,7 @@ function draw(){
     tx.fillStyle='#22335f'; tx.fillRect(6,i*56+4,500,50); tx.fillStyle='#fff'; tx.fillText(l,256,i*56+39);
     if(i<4){tx.fillText('−',44,i*56+39); tx.fillText('+',468,i*56+39);}
   });
-  tx.font='19px sans-serif'; tx.fillText('Bodies of 600+ particles become stars.',256,530); tx.fillText('Grip: empty. A: pause. B: speed.',256,556);
+  tx.font='19px sans-serif'; tx.fillText('Pick Star under Throw to get flares.',256,530); tx.fillText('Grip: empty. A: pause. B: speed.',256,556);
   tex.needsUpdate=true;
 }
 const panel=new THREE.Mesh(new THREE.PlaneGeometry(0.5,0.555),new THREE.MeshBasicMaterial({map:tex}));
@@ -229,7 +243,7 @@ function press(){
   const row=Math.floor((1-hit.uv.y)*568/56),d=hit.uv.x<0.5?-1:1;
   if(row===0){limit=Math.min(MAX,Math.max(300,limit+d*100)); if(n>limit) remove(0,n-limit);}
   else if(row===1) per=Math.min(1000,Math.max(50,per+d*50));
-  else if(row===2) pick=(pick+d+6)%6;
+  else if(row===2) pick=(pick+d+7)%7;
   else if(row===3) bound=Math.min(3,Math.max(0,bound+d));
   else if(presets[row-4]) presets[row-4][1]();
   draw(); return true;
@@ -289,7 +303,7 @@ if(navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
   if(!ok) return; btn.disabled=false; btn.textContent='Enter VR';
   btn.onclick=async()=>{
     const s=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
-    renderer.xr.setReferenceSpaceType('local-floor'); await renderer.xr.setSession(s);
+    renderer.xr.setReferenceSpaceType('local-floor'); await renderer.xr.setSession(s); renderer.xr.setFoveation?.(1);
   };
 });
 
@@ -310,22 +324,19 @@ renderer.setAnimationLoop(t=>{
     const d=Math.hypot(pos[i*3],pos[i*3+1]-1.3,pos[i*3+2]+1.1);
     if(!(d<=BOUNDS[bound])&&(bound<3||!isFinite(d))||(starM&&d<sun.scale.x)) remove(i,1);
   }
-  // clumps of STAR or more particles ignite
-  const clumps=new Map();
+  const stars=[], lit=[];
   for(let i=0;i<n;i++){
-    const r=find(i); let s=clumps.get(r); if(!s) clumps.set(r,s={num:0,c:new THREE.Vector3(),r:0});
-    s.num++; s.c.x+=pos[i*3]; s.c.y+=pos[i*3+1]; s.c.z+=pos[i*3+2];
-  }
-  const stars=[];
-  for(const s of clumps.values()) if(s.num>=STAR){s.c.divideScalar(s.num); s.r=radius(s.num); stars.push(s);}
-  if(starM) stars.push({c:sun.position,r:sun.scale.x});
-  for(let i=0;i<n;i++){
-    const a=i*3,star=clumps.get(find(i)).num>=STAR;
-    const solid=Math.min(Math.max((rho[i]-1.03)/1.2,0),1);
-    info.set([0.012+0.01*solid,star?0:heat[i],star?8:kind[i],inv[i]],i*4);
+    const a=i*3, solid=Math.min(Math.max((rho[i]-1.03)/1.2,0),1);
+    info.set([0.012+0.01*solid,kind[i]===8?0:heat[i],kind[i],inv[i]],i*4);
     const len=Math.hypot(nr[a],nr[a+1],nr[a+2]),f=len?Math.min(len/(rho[i]*0.012),1)/len:0;
     shade[a]=nr[a]*f; shade[a+1]=nr[a+1]*f; shade[a+2]=nr[a+2]*f;
+    if(kind[i]===8&&len*f>0.6) lit.push(i);
   }
+  if(lit.length){
+    const i=lit[Math.floor(Math.random()*lit.length)], u=new THREE.Vector3().fromArray(shade,i*3).normalize();
+    stars.push({c:new THREE.Vector3().fromArray(pos,i*3).addScaledVector(u,-0.08),r:0.08,u});
+  }
+  if(starM) stars.push({c:sun.position,r:sun.scale.x});
   geo.instanceCount=n; for(const q of attrs) q.needsUpdate=true;
   if(!paused) updateFlares(stars,dt);
   sky.position.setFromMatrixPosition((renderer.xr.isPresenting?renderer.xr.getCamera(camera):camera).matrixWorld);
