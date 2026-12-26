@@ -7,30 +7,31 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
 // metres, seconds, G = 1
-const MAX=2000,H=0.06,H2=H*H,EPS2=0.015**2,PM=0.02/300,DT=0.01,C=21/(2*Math.PI*H**3);
-const K=2*0.12*0.12/Math.PI, TOUCH=0.025, STIFF=40, DAMP=8, STAR=600;
+const MAX=2000,H=0.05,H2=H*H,EPS2=0.015**2,PM=0.02/300,DT=0.01,C=21/(2*Math.PI*H**3);
+const K=2*0.12*0.12/Math.PI, TOUCH=0.025, STIFF=40, DAMP=5, STAR=600;
 const F=k=>new Float32Array(MAX*k);
 const pos=F(3),vel=F(3),acc=F(3),nr=F(3),mat=F(3),shade=F(3),info=F(4),rho=F(1),heat=F(1),dh=F(1),pk=F(1),kind=F(1),inv=F(1);
 const pairs=new Int32Array(MAX*160), grav=F(3), cell=new Int32Array(MAX*3), next=new Int32Array(MAX), table=new Int32Array(4096);
-let fresh=true, phase=0;
+let THERM=0.02;
+const IMPACT={b:0.92,v:1.14,ratio:0.4,spin:3};
+const sz=F(1), ms=F(1);
 let n=0,limit=900,per=200,starM=0,paused=false,speed=0,pick=0,bound=1;
 const SPEEDS=[1,2,0.25], BOUNDS=[10,50,200,Infinity];
 const THROWS=['Random','Earth-like','Gas giant','Mars-like','Moon rock','Ice giant','Star'];
 const hash=(x,y,z)=>(Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791))&4095;
 
 function step(){
-  // long-range gravity changes slowly: refresh a quarter of the particles per step
-  phase=(phase+1)%4;
-  for(let i=fresh?0:phase;i<n;i+=fresh?1:4){
-    const px=pos[i*3],py=pos[i*3+1],pz=pos[i*3+2];
+  // exact gravity, each pair once (delaying it made spinning bodies gain energy)
+  grav.fill(0,0,n*3);
+  for(let i=0;i<n;i++){
+    const a=i*3,px=pos[a],py=pos[a+1],pz=pos[a+2],mi=ms[i];
     let gx=0,gy=0,gz=0;
-    for(let b=0,e=n*3;b<e;b+=3){
-      const x=pos[b]-px,y=pos[b+1]-py,z=pos[b+2]-pz,q=x*x+y*y+z*z+EPS2,g=PM/(q*Math.sqrt(q));
-      gx+=g*x; gy+=g*y; gz+=g*z;
+    for(let j=i+1,b=a+3;j<n;j++,b+=3){
+      const x=pos[b]-px,y=pos[b+1]-py,z=pos[b+2]-pz,q=x*x+y*y+z*z+EPS2,u=1/(q*Math.sqrt(q)),g=ms[j]*u,h=mi*u;
+      gx+=g*x; gy+=g*y; gz+=g*z; grav[b]-=h*x; grav[b+1]-=h*y; grav[b+2]-=h*z;
     }
-    grav[i*3]=gx; grav[i*3+1]=gy; grav[i*3+2]=gz;
+    grav[a]+=gx; grav[a+1]+=gy; grav[a+2]+=gz;
   }
-  fresh=false;
   acc.set(grav.subarray(0,n*3)); nr.fill(0,0,n*3); dh.fill(0,0,n); rho.fill(PM*C,0,n);
   // short-range forces: only look in neighbouring grid cells
   table.fill(-1);
@@ -43,15 +44,19 @@ function step(){
       if(cell[b]!==ox||cell[b+1]!==oy||cell[b+2]!==oz) continue;
       const x=pos[a]-pos[b],y=pos[a+1]-pos[b+1],z=pos[a+2]-pos[b+2],r2=x*x+y*y+z*z;
       if(r2>=H2) continue;
-      const d=Math.sqrt(r2)||1e-6,t=1-d/H,w=PM*C*t*t*t*t*(1+4*d/H);
-      rho[i]+=w; rho[j]+=w;
-      nr[a]+=x*w; nr[a+1]+=y*w; nr[a+2]+=z*w; nr[b]-=x*w; nr[b+1]-=y*w; nr[b+2]-=z*w;
-      if(np<pairs.length){pairs[np++]=i; pairs[np++]=j;}
-      if(d<TOUCH){
+      const d=Math.sqrt(r2)||1e-6,s2=(sz[i]+sz[j])/2,touch=TOUCH*s2;
+      if(sz[i]===1&&sz[j]===1){
+        const t=1-d/H,w=PM*C*t*t*t*t*(1+4*d/H);
+        rho[i]+=w; rho[j]+=w;
+        nr[a]+=x*w; nr[a+1]+=y*w; nr[a+2]+=z*w; nr[b]-=x*w; nr[b+1]-=y*w; nr[b+2]-=z*w;
+        if(np<pairs.length){pairs[np++]=i; pairs[np++]=j;}
+      }
+      if(d<touch){
+        if(sz[i]<1){nr[a]+=x*2; nr[a+1]+=y*2; nr[a+2]+=z*2; nr[b]-=x*2; nr[b+1]-=y*2; nr[b+2]-=z*2;}
         const vn=((vel[a]-vel[b])*x+(vel[a+1]-vel[b+1])*y+(vel[a+2]-vel[b+2])*z)/d;
-        const f=Math.max(STIFF*(1-d/TOUCH)-DAMP*vn,0)/d;
+        const f=Math.max(STIFF*s2*(1-d/touch)-DAMP*vn,0)/d;
         acc[a]+=f*x; acc[a+1]+=f*y; acc[a+2]+=f*z; acc[b]-=f*x; acc[b+1]-=f*y; acc[b+2]-=f*z;
-        if(vn<-0.08){const q=-vn*0.02; dh[i]+=q; dh[j]+=q;}
+        if(vn<-0.05){const q=(-vn-0.05)*0.08; dh[i]+=q; dh[j]+=q;}
       }
     }
     cell[a]=cx; cell[a+1]=cy; cell[a+2]=cz;
@@ -63,7 +68,8 @@ function step(){
     const vx=(vel[a]-vel[b])*x+(vel[a+1]-vel[b+1])*y+(vel[a+2]-vel[b+2])*z;
     let v=0;
     if(vx<0){const mu=H*vx/(r2+0.01*H2),rb=(rho[i]+rho[j])/2; v=(-mu*Math.sqrt(2*K*rb)+2*mu*mu)/rb;}
-    const f=-PM*(pk[i]+pk[j]+v)*grad;
+    const hq=0.5*PM*v*vx*grad*DT*60; dh[i]+=hq; dh[j]+=hq; // shock heating
+    const f=-PM*(pk[i]+pk[j]+THERM*(heat[i]/rho[i]+heat[j]/rho[j])+v)*grad;
     acc[a]+=f*x; acc[a+1]+=f*y; acc[a+2]+=f*z; acc[b]-=f*x; acc[b+1]-=f*y; acc[b+2]-=f*z;
   }
   for(let i=0;i<n;i++){
@@ -72,8 +78,8 @@ function step(){
       const x=pos[a],y=pos[a+1]-1.3,z=pos[a+2]+1.1,q=x*x+y*y+z*z+0.0025,f=starM/(q*Math.sqrt(q));
       acc[a]-=f*x; acc[a+1]-=f*y; acc[a+2]-=f*z;
     }
-    for(let c=a;c<a+3;c++){vel[c]=Math.max(-3,Math.min(3,vel[c]+acc[c]*DT)); pos[c]+=vel[c]*DT;}
-    heat[i]=Math.min(heat[i]*0.997+dh[i]*0.1,1);
+    for(let c=a;c<a+3;c++){vel[c]=Math.max(-1.5,Math.min(1.5,vel[c]+acc[c]*DT)); pos[c]+=vel[c]*DT;}
+    heat[i]=Math.min(heat[i]*0.998+dh[i],1);
   }
 }
 
@@ -86,22 +92,23 @@ const radius=c=>0.026*Math.cbrt(0.239*c);
 function particle(p,v,m,type,k,invR){
   if(n>=limit) return;
   const a=n*3;
-  pos.set(p,a); vel.set(v,a); mat.set(m,a); nr.fill(0,a,a+3); fresh=true;
-  kind[n]=type; pk[n]=k; inv[n]=invR; heat[n]=0; rho[n]=2; n++;
+  pos.set(p,a); vel.set(v,a); mat.set(m,a); nr.fill(0,a,a+3);
+  kind[n]=type; pk[n]=k; inv[n]=invR; heat[n]=0; rho[n]=2; sz[n]=1; ms[n]=PM; n++;
 }
 // Let each new size of body settle in private once, so it spawns already at rest
 const cache={};
 function settled(count,rocky){
   const key=count+':'+rocky;
   if(cache[key]) return cache[key];
-  const arrays=[pos,vel,mat,kind,pk,inv,heat,rho], saved=arrays.map(q=>q.slice()), oldN=n, oldStar=starM;
+  const arrays=[pos,vel,mat,kind,pk,inv,heat,rho,sz,ms], saved=arrays.map(q=>q.slice()), oldN=n, oldStar=starM;
   n=0; starM=0;
   for(let i=0;i<count;i++) particle(ball[i].map(q=>q*0.026),[0,0,0],[0,0,0],1,K*(rocky&&i<count*0.3?0.5:1.1),1);
   for(let k=0;k<90;k++){step(); for(let c=0;c<n*3;c++) vel[c]*=0.85;}
+  heat.fill(0,0,count);
   const out=pos.slice(0,count*3), mid=[0,0,0];
   for(let c=0;c<count*3;c++) mid[c%3]+=out[c]/count;
   for(let c=0;c<count*3;c++) out[c]-=mid[c%3];
-  arrays.forEach((q,i)=>q.set(saved[i])); n=oldN; starM=oldStar; fresh=true;
+  arrays.forEach((q,i)=>q.set(saved[i])); n=oldN; starM=oldStar;
   return cache[key]=out;
 }
 function addBody(count,p,v,type,spin=(Math.random()-0.5)*0.5){
@@ -115,40 +122,52 @@ function addBody(count,p,v,type,spin=(Math.random()-0.5)*0.5){
 }
 function remove(s,c){
   for(const q of [pos,vel,mat,nr,grav]) q.copyWithin(s*3,(s+c)*3,n*3);
-  for(const q of [kind,pk,inv,heat,rho]) q.copyWithin(s,s+c,n);
+  for(const q of [kind,pk,inv,heat,rho,sz,ms]) q.copyWithin(s,s+c,n);
   n-=c;
 }
 
 // presets (the centre is 1.3 m up, 1.1 m ahead)
 const at=(x,y,z)=>[x,1.3+y,z-1.1];
-function empty(){n=0; starM=0; sun.visible=false; flares.forEach(f=>f.life=0);}
+function empty(){n=0;  starM=0; sun.visible=false; flares.forEach(f=>f.life=0);}
 function central(m,r){starM=m; sun.visible=true; sun.scale.setScalar(r);}
-function moon(){
+function moon(){ // no scripting: whatever orbits afterwards got there by physics
   empty();
-  const nt=Math.min(Math.round(limit*0.6),450),ni=Math.round(nt*0.2);
-  const R=radius(nt)+radius(ni),M=PM*(nt+ni),d=0.55,vc=1.05*Math.sqrt(2*M/R);
-  const v0=Math.sqrt(Math.max(vc*vc-2*M/R+2*M/d,0.01)),s=Math.min(vc*R*0.707/(d*v0),0.9),c=Math.sqrt(1-s*s),f=ni/(nt+ni);
-  addBody(nt,at(-d*f,0,0),[v0*c*f,0,-v0*s*f],1,1);
+  const nt=Math.min(Math.round(limit*0.75),450),ni=Math.round(nt*IMPACT.ratio);
+  const R=radius(nt)+radius(ni),M=PM*(nt+ni),d=0.55,vc=IMPACT.v*Math.sqrt(2*M/R);
+  const v0=Math.sqrt(Math.max(vc*vc-2*M/R+2*M/d,0.01)),s=Math.min(vc*R*IMPACT.b/(d*v0),0.95),c=Math.sqrt(1-s*s),f=ni/(nt+ni);
+  addBody(nt,at(-d*f,0,0),[v0*c*f,0,-v0*s*f],1,IMPACT.spin);
   addBody(ni,at(d*(1-f),0,0),[-v0*c*(1-f),0,v0*s*(1-f)],4,0);
 }
 function disk(){ // 1 AU = 25 cm, from 1 to 12 AU
-  empty(); central(0.25,0.08);
+  empty(); central(0.25,0.12);
   for(let i=0,c=Math.round(limit*0.95);i<c;i++){
     const r=0.25+Math.random()*2.75,t=Math.random()*2*Math.PI,v=Math.sqrt(starM/r);
-    particle(at(r*Math.cos(t),(Math.random()-0.5)*0.02*r,r*Math.sin(t)),[v*Math.sin(t),0,-v*Math.cos(t)],[Math.random(),r/3,Math.random()],10,K*0.15,8);
+    particle(at(r*Math.cos(t),(Math.random()-0.5)*0.008*r,r*Math.sin(t)),[v*Math.sin(t),0,-v*Math.cos(t)],[Math.random(),r/3,Math.random()],10,0,8);
+    sz[n-1]=0.4; ms[n-1]=PM*0.25;
   }
 }
-function solar(){ // distances to scale, 1 AU = 1 m; sizes enlarged
-  empty(); central(0.1,0.12); bound=Math.max(bound,1);
-  const s=Math.min(limit,1400)/900;
-  [[0.39,28,4],[0.72,55,7],[1,65,1],[1.52,40,3],[5.2,220,2],[9.54,160,6],[19.2,100,5],[30.1,100,5]].forEach(([r,c,type],i)=>{
-    const t=i<4?i*1.7+0.6:-1.57+(i-5.5)*0.5,v=Math.sqrt(starM/r);
-    const p=at(r*Math.cos(t),0,r*Math.sin(t)),u=[-v*Math.sin(t),0,v*Math.cos(t)];
-    addBody(c*s,p,u,type,0.6);
-    if(type===6) for(let k=0;k<60*s;k++){
-      const q=radius(c*s)*(1.7+Math.random()*0.6),a=Math.random()*2*Math.PI,w=Math.sqrt(PM*c*s/q);
-      particle([p[0]+q*Math.cos(a),p[1],p[2]+q*Math.sin(a)],[u[0]-w*Math.sin(a),0,u[2]+w*Math.cos(a)],[Math.random(),0,0],10,0,9);
-    }
+function ballOf(count,size,p,v,type,mass=PM){
+  for(let i=0;i<count;i++){
+    const q=ball[i].map(x=>x*0.026*size);
+    particle([p[0]+q[0],p[1]+q[1],p[2]+q[2]],v,[Math.random(),0,0],type,0,1);
+    sz[n-1]=size; ms[n-1]=mass;
+  }
+}
+const circ=(M,d,soft)=>Math.sqrt(M*d*d/(d*d+soft)**1.5);
+function solar(){ // every planet is particles held by its own gravity; scale is compressed
+  empty(); central(0.1,0.13);
+  const k=Math.min(limit,1200)/900;
+  [[0.39,20,0.3,4],[0.72,45,0.4,7],[1,50,0.4,1],[1.52,30,0.4,3],[5.2,170,0.5,2],[9.54,130,0.5,6],[19.2,70,0.45,5],[30.1,70,0.45,5]].forEach(([au,count,size,type],i)=>{
+    const d=[0.45,0.67,0.92,1.22,1.8,2.5,3.3,4.1][i],t=i*2.4,v=circ(starM,d,0.0025),c=Math.round(count*k);
+    const p=at(d*Math.cos(t),0,d*Math.sin(t)),u=[-v*Math.sin(t),0,v*Math.cos(t)];
+    const pm=PM*(i===0?0.15:i<4?0.05:0.02);
+    ballOf(c,size,p,u,type,pm);
+    const sat=(q,a,num,s,kindOf,mass)=>{
+      const w=circ(pm*c,q,EPS2);
+      ballOf(num,s,[p[0]+q*Math.cos(a),p[1],p[2]+q*Math.sin(a)],[u[0]-w*Math.sin(a),0,u[2]+w*Math.cos(a)],kindOf,mass);
+    };
+    if(i===2) sat(0.042,0,1,0.6,4,PM*0.003);
+    if(i===5) for(let j=0;j<90*k;j++) sat(0.065+Math.random()*0.03,Math.random()*6.283,1,0.25,10,PM*0.0005);
   });
 }
 function pair(){
@@ -166,7 +185,7 @@ const renderer=new THREE.WebGLRenderer({antialias:true});
 renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true; renderer.xr.setFramebufferScaleFactor(0.9); document.body.appendChild(renderer.domElement);
 const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
 
-const sphere=new THREE.SphereGeometry(1,7,5),geo=new THREE.InstancedBufferGeometry();
+const sphere=new THREE.SphereGeometry(1,6,4),geo=new THREE.InstancedBufferGeometry();
 geo.index=sphere.index; geo.setAttribute('position',sphere.attributes.position);
 const attrs=[['offset',pos,3],['mat',mat,3],['info',info,4],['outward',shade,3]].map(([k,arr,s])=>{
   const q=new THREE.InstancedBufferAttribute(arr,s).setUsage(THREE.DynamicDrawUsage); geo.setAttribute(k,q); return q;});
@@ -319,6 +338,7 @@ renderer.setAnimationLoop(t=>{
   while(bank>=DT){
     bank-=DT; if(paused) continue;
     step();
+    
   }
   for(let i=n-1;i>=0;i--){
     const d=Math.hypot(pos[i*3],pos[i*3+1]-1.3,pos[i*3+2]+1.1);
@@ -327,7 +347,7 @@ renderer.setAnimationLoop(t=>{
   const stars=[], lit=[];
   for(let i=0;i<n;i++){
     const a=i*3, solid=Math.min(Math.max((rho[i]-1.03)/1.2,0),1);
-    info.set([0.012+0.01*solid,kind[i]===8?0:heat[i],kind[i],inv[i]],i*4);
+    info.set([(sz[i]<1?0.022:0.012+0.01*solid)*sz[i],kind[i]===8?0:heat[i],kind[i],inv[i]],i*4);
     const len=Math.hypot(nr[a],nr[a+1],nr[a+2]),f=len?Math.min(len/(rho[i]*0.012),1)/len:0;
     shade[a]=nr[a]*f; shade[a+1]=nr[a+1]*f; shade[a+2]=nr[a+2]*f;
     if(kind[i]===8&&len*f>0.6) lit.push(i);
@@ -337,7 +357,7 @@ renderer.setAnimationLoop(t=>{
     stars.push({c:new THREE.Vector3().fromArray(pos,i*3).addScaledVector(u,-0.08),r:0.08,u});
   }
   if(starM) stars.push({c:sun.position,r:sun.scale.x});
-  geo.instanceCount=n; for(const q of attrs) q.needsUpdate=true;
+  geo.instanceCount=n; for(const q of attrs){q.updateRange.count=n*q.itemSize; q.needsUpdate=true;}
   if(!paused) updateFlares(stars,dt);
   sky.position.setFromMatrixPosition((renderer.xr.isPresenting?renderer.xr.getCamera(camera):camera).matrixWorld);
   renderer.render(scene,camera);
