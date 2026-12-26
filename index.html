@@ -5,9 +5,9 @@
 #ui{position:fixed;left:16px;bottom:16px}button{font:inherit;font-size:18px;padding:12px 22px;border:0;border-radius:8px;background:#ffc46b;color:#1a1204}button:disabled{opacity:.5}</style>
 </head><body><div id="ui"><button id="vr" disabled>VR not available here</button></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script>
+<script id="sim" type="text/plain">
 // metres, seconds, G = 1
-const MAX=2000,H=0.05,H2=H*H,EPS2=0.015**2,PM=0.02/300,DT=0.01,C=21/(2*Math.PI*H**3);
+const MAX=3000,H=0.05,H2=H*H,EPS2=0.015**2,PM=0.02/300,DT=0.01,C=21/(2*Math.PI*H**3);
 const K=2*0.12*0.12/Math.PI, TOUCH=0.025, STIFF=40, DAMP=5, STAR=600;
 const F=k=>new Float32Array(MAX*k);
 const pos=F(3),vel=F(3),acc=F(3),nr=F(3),mat=F(3),shade=F(3),info=F(4),rho=F(1),heat=F(1),dh=F(1),pk=F(1),kind=F(1),inv=F(1);
@@ -20,7 +20,50 @@ const SPEEDS=[1,2,0.25], BOUNDS=[10,50,200,Infinity];
 const THROWS=['Random','Earth-like','Gas giant','Mars-like','Moon rock','Ice giant','Star'];
 const hash=(x,y,z)=>(Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791))&4095;
 
+const NN=MAX*4, ord=new Int32Array(MAX), tmp=new Int32Array(MAX), stack=new Int32Array(512);
+const D=()=>new Float64Array(NN), I=()=>new Int32Array(NN);
+const tm=D(),tx=D(),ty=D(),tz=D(),ts=D(),lo=I(),hi=I(),kid=I(),kids=I();
+let nodes=0;
+function build(k,a,b,x,y,z,h,depth){
+  let m=0,sx=0,sy=0,sw=0;
+  for(let q=a;q<b;q++){const i=ord[q],w=ms[i]; m+=w; sx+=w*pos[i*3]; sy+=w*pos[i*3+1]; sw+=w*pos[i*3+2];}
+  tm[k]=m; tx[k]=sx/m; ty[k]=sy/m; tz[k]=sw/m; ts[k]=4*h*h; lo[k]=a; hi[k]=b; kids[k]=0;
+  if(b-a<=8||depth>14||nodes+8>NN) return;
+  const oct=i=>(pos[i*3]>x?1:0)|(pos[i*3+1]>y?2:0)|(pos[i*3+2]>z?4:0), at=[0,0,0,0,0,0,0,0], end=[0,0,0,0,0,0,0,0];
+  for(let q=a;q<b;q++) end[oct(ord[q])]++;
+  for(let o=0,c=a;o<8;o++){at[o]=c; c+=end[o]; end[o]=c;}
+  const from=at.slice();
+  for(let q=a;q<b;q++) tmp[at[oct(ord[q])]++]=ord[q];
+  for(let q=a;q<b;q++) ord[q]=tmp[q];
+  kid[k]=nodes;
+  for(let o=0;o<8;o++) if(end[o]>from[o]) kids[k]++;
+  nodes+=kids[k];
+  h/=2;
+  for(let o=0,c=kid[k];o<8;o++) if(end[o]>from[o]) build(c++,from[o],end[o],x+(o&1?h:-h),y+(o&2?h:-h),z+(o&4?h:-h),h,depth+1);
+}
+function treeGravity(){
+  const min=[1e9,1e9,1e9],max=[-1e9,-1e9,-1e9];
+  for(let i=0;i<n;i++){ord[i]=i; for(let c=0;c<3;c++){const v=pos[i*3+c]; if(v<min[c])min[c]=v; if(v>max[c])max[c]=v;}}
+  nodes=1;
+  build(0,0,n,(min[0]+max[0])/2,(min[1]+max[1])/2,(min[2]+max[2])/2,Math.max(max[0]-min[0],max[1]-min[1],max[2]-min[2])/2+0.01,0);
+  for(let i=0;i<n;i++){
+    const px=pos[i*3],py=pos[i*3+1],pz=pos[i*3+2];
+    let gx=0,gy=0,gz=0,top=1; stack[0]=0;
+    while(top){
+      const k=stack[--top],x=tx[k]-px,y=ty[k]-py,z=tz[k]-pz,d=x*x+y*y+z*z;
+      if(ts[k]<0.5*d){const q=d+EPS2,g=tm[k]/(q*Math.sqrt(q)); gx+=g*x; gy+=g*y; gz+=g*z;}
+      else if(kids[k]) for(let c=0;c<kids[k];c++) stack[top++]=kid[k]+c;
+      else for(let e=lo[k];e<hi[k];e++){
+        const j=ord[e],u=pos[j*3]-px,v=pos[j*3+1]-py,w=pos[j*3+2]-pz,q=u*u+v*v+w*w+EPS2,g=ms[j]/(q*Math.sqrt(q));
+        gx+=g*u; gy+=g*v; gz+=g*w;
+      }
+    }
+    grav[i*3]=gx; grav[i*3+1]=gy; grav[i*3+2]=gz;
+  }
+}
+
 function step(){
+  if(n>700) treeGravity(); else {
   // exact gravity, each pair once (delaying it made spinning bodies gain energy)
   grav.fill(0,0,n*3);
   for(let i=0;i<n;i++){
@@ -31,6 +74,7 @@ function step(){
       gx+=g*x; gy+=g*y; gz+=g*z; grav[b]-=h*x; grav[b+1]-=h*y; grav[b+2]-=h*z;
     }
     grav[a]+=gx; grav[a+1]+=gy; grav[a+2]+=gz;
+  }
   }
   acc.set(grav.subarray(0,n*3)); nr.fill(0,0,n*3); dh.fill(0,0,n); rho.fill(PM*C,0,n);
   // short-range forces: only look in neighbouring grid cells
@@ -177,6 +221,51 @@ function pair(){
 }
 const newType=()=>pick===6?8:pick?pick:1+Math.floor(Math.random()*5);
 
+
+const sun={visible:false,scale:{x:0.1,setScalar(v){this.x=v;}}}, flares=[];
+const cmds={moon,disk,solar,pair,empty,add:addBody};
+onmessage=e=>{
+  const m=e.data; limit=m.limit; per=m.per; bound=m.bound; speed=m.speed; paused=m.paused;
+  if(n>limit) remove(0,n-limit);
+  if(cmds[m.cmd]) cmds[m.cmd](...m.a);
+};
+let due=0;
+function tick(){
+  const t0=performance.now();
+  if(!paused){due+=SPEEDS[speed]; while(due>=1){step(); due--;}}
+  for(let i=n-1;i>=0;i--){
+    const d=Math.hypot(pos[i*3],pos[i*3+1]-1.3,pos[i*3+2]+1.1);
+    if(!(d<=BOUNDS[bound])&&(bound<3||!isFinite(d))||(starM&&d<sun.scale.x)) remove(i,1);
+  }
+  const lit=[];
+  for(let i=0;i<n;i++){
+    const a=i*3, solid=Math.min(Math.max((rho[i]-1.03)/1.2,0),1);
+    info.set([(sz[i]<1?0.022:0.012+0.01*solid)*sz[i],kind[i]===8?0:heat[i],kind[i],inv[i]],i*4);
+    const len=Math.hypot(nr[a],nr[a+1],nr[a+2]),f=len?Math.min(len/(rho[i]*0.012),1)/len:0;
+    shade[a]=nr[a]*f; shade[a+1]=nr[a+1]*f; shade[a+2]=nr[a+2]*f;
+    if(kind[i]===8&&len*f>0.6) lit.push(i);
+  }
+  let flare=null;
+  if(lit.length){const i=lit[Math.floor(Math.random()*lit.length)]; flare={p:Array.from(pos.subarray(i*3,i*3+3)),u:Array.from(shade.subarray(i*3,i*3+3))};}
+  const out={n,flare,sun:starM?sun.scale.x:0,pos:pos.slice(0,n*3),mat:mat.slice(0,n*3),info:info.slice(0,n*4),shade:shade.slice(0,n*3)};
+  postMessage(out,[out.pos.buffer,out.mat.buffer,out.info.buffer,out.shade.buffer]);
+  setTimeout(tick,Math.max(0,14-(performance.now()-t0)));
+}
+tick();
+</script>
+<script>
+const MAX=3000,BOUNDS=[10,50,200,Infinity],THROWS=['Random','Earth-like','Gas giant','Mars-like','Moon rock','Ice giant','Star'];
+const F=k=>new Float32Array(MAX*k), pos=F(3),mat=F(3),info=F(4),shade=F(3);
+let n=0,limit=900,per=200,paused=false,speed=0,pick=0,bound=1,flare=null;
+const radius=c=>0.026*Math.cbrt(0.239*c);
+const newType=()=>pick===6?8:pick?pick:1+Math.floor(Math.random()*5);
+// physics runs on its own thread so head tracking stays smooth
+const sim=new Worker(URL.createObjectURL(new Blob([document.getElementById('sim').textContent],{type:'text/javascript'})));
+const send=(cmd,a=[])=>sim.postMessage({cmd,a,limit,per,bound,speed,paused});
+const moon=()=>send('moon'), disk=()=>send('disk'), solar=()=>{bound=Math.max(bound,1); send('solar');}, pair=()=>send('pair');
+const empty=()=>{send('empty'); flares.forEach(f=>f.life=0);};
+const addBody=(...a)=>send('add',a);
+
 // rendering
 const scene=new THREE.Scene(); scene.background=new THREE.Color(0x02030a);
 const camera=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,0.01,2000);
@@ -185,7 +274,7 @@ const renderer=new THREE.WebGLRenderer({antialias:true});
 renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true; renderer.xr.setFramebufferScaleFactor(0.9); document.body.appendChild(renderer.domElement);
 const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
 
-const sphere=new THREE.SphereGeometry(1,6,4),geo=new THREE.InstancedBufferGeometry();
+const sphere=new THREE.SphereGeometry(1,5,4),geo=new THREE.InstancedBufferGeometry();
 geo.index=sphere.index; geo.setAttribute('position',sphere.attributes.position);
 const attrs=[['offset',pos,3],['mat',mat,3],['info',info,4],['outward',shade,3]].map(([k,arr,s])=>{
   const q=new THREE.InstancedBufferAttribute(arr,s).setUsage(THREE.DynamicDrawUsage); geo.setAttribute(k,q); return q;});
@@ -260,7 +349,7 @@ const ray=new THREE.Raycaster();
 function press(){
   const hit=ray.intersectObject(panel)[0]; if(!hit) return false;
   const row=Math.floor((1-hit.uv.y)*568/56),d=hit.uv.x<0.5?-1:1;
-  if(row===0){limit=Math.min(MAX,Math.max(300,limit+d*100)); if(n>limit) remove(0,n-limit);}
+  if(row===0){limit=Math.min(MAX,Math.max(300,limit+d*300));}
   else if(row===1) per=Math.min(1000,Math.max(50,per+d*50));
   else if(row===2) pick=(pick+d+7)%7;
   else if(row===3) bound=Math.min(3,Math.max(0,bound+d));
@@ -326,38 +415,24 @@ if(navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
   };
 });
 
+sim.onmessage=e=>{
+  const d=e.data; n=d.n; flare=d.flare; pos.set(d.pos); mat.set(d.mat); info.set(d.info); shade.set(d.shade);
+  sun.visible=d.sun>0; if(d.sun) sun.scale.setScalar(d.sun);
+  geo.instanceCount=n; for(const q of attrs){q.updateRange.count=n*q.itemSize; q.needsUpdate=true;}
+};
+sim.onerror=e=>{btn.textContent='Physics error: '+e.message;};
 moon(); draw();
-let last=0,bank=0;
+let last=0;
 renderer.setAnimationLoop(t=>{
   const dt=Math.min((t-last)/1000,0.05); last=t;
-  bank=Math.min(bank+dt*SPEEDS[speed],DT*Math.max(1,SPEEDS[speed]));
   for(const h of hands){
     h.hist.push({p:h.c.position.clone(),t}); if(h.hist.length>6) h.hist.shift();
     if(renderer.xr.isPresenting&&h.pad) locomote(h,dt);
   }
-  while(bank>=DT){
-    bank-=DT; if(paused) continue;
-    step();
-    
-  }
-  for(let i=n-1;i>=0;i--){
-    const d=Math.hypot(pos[i*3],pos[i*3+1]-1.3,pos[i*3+2]+1.1);
-    if(!(d<=BOUNDS[bound])&&(bound<3||!isFinite(d))||(starM&&d<sun.scale.x)) remove(i,1);
-  }
-  const stars=[], lit=[];
-  for(let i=0;i<n;i++){
-    const a=i*3, solid=Math.min(Math.max((rho[i]-1.03)/1.2,0),1);
-    info.set([(sz[i]<1?0.022:0.012+0.01*solid)*sz[i],kind[i]===8?0:heat[i],kind[i],inv[i]],i*4);
-    const len=Math.hypot(nr[a],nr[a+1],nr[a+2]),f=len?Math.min(len/(rho[i]*0.012),1)/len:0;
-    shade[a]=nr[a]*f; shade[a+1]=nr[a+1]*f; shade[a+2]=nr[a+2]*f;
-    if(kind[i]===8&&len*f>0.6) lit.push(i);
-  }
-  if(lit.length){
-    const i=lit[Math.floor(Math.random()*lit.length)], u=new THREE.Vector3().fromArray(shade,i*3).normalize();
-    stars.push({c:new THREE.Vector3().fromArray(pos,i*3).addScaledVector(u,-0.08),r:0.08,u});
-  }
-  if(starM) stars.push({c:sun.position,r:sun.scale.x});
-  geo.instanceCount=n; for(const q of attrs){q.updateRange.count=n*q.itemSize; q.needsUpdate=true;}
+  send('cfg');
+  const stars=[];
+  if(flare){const u=new THREE.Vector3(...flare.u).normalize(); stars.push({c:new THREE.Vector3(...flare.p).addScaledVector(u,-0.08),r:0.08,u});}
+  if(sun.visible) stars.push({c:sun.position,r:sun.scale.x});
   if(!paused) updateFlares(stars,dt);
   sky.position.setFromMatrixPosition((renderer.xr.isPresenting?renderer.xr.getCamera(camera):camera).matrixWorld);
   renderer.render(scene,camera);
